@@ -1,0 +1,126 @@
+# proxySetup
+
+One-command deployment of a **VMess + WebSocket + TLS** proxy on a fresh **Debian 13 (trixie)**
+server, using [sing-box](https://sing-box.sagernet.org/) behind [Caddy](https://caddyserver.com/)
+(automatic Let's Encrypt certificates), plus a small CLI, `proxyctl`, to check status and export
+a Clash/Mihomo config.
+
+```
+client ──TLS:443──▶ Caddy ──(secret WS path)──▶ sing-box (127.0.0.1 only)
+                       └──(everything else)──▶ static placeholder site
+```
+
+## Requirements
+
+- A fresh Debian 13 server (amd64 or arm64) with root access and systemd
+- A domain (e.g. `proxy.example.com`) with an **A/AAAA record pointing at the server**.
+  If you use Cloudflare, set the record to *DNS only* (grey cloud) at least while installing.
+- Ports **80** and **443** reachable from the internet (80 is needed for the ACME challenge)
+
+## Install
+
+```bash
+apt-get update && apt-get install -y git
+git clone <this-repo-url> proxySetup && cd proxySetup
+sudo ./install.sh -d proxy.example.com -e you@example.com
+```
+
+| Option | Meaning |
+|---|---|
+| `-d, --domain` | Domain for the server (required on first install) |
+| `-e, --email` | ACME account email (optional, recommended) |
+| `--regen` | Generate a new UUID, WS path and local port |
+| `--singbox-version VER` | Install a specific sing-box version instead of latest stable |
+| `--skip-dns-check` | Don't verify the domain resolves to this server |
+
+The installer can be re-run safely. It keeps the existing UUID and WS path (so clients keep
+working) unless you pass `--regen`.
+
+What it does:
+1. Checks the OS and architecture, and that the domain resolves to this server's public IP
+2. Installs sing-box from the official GitHub release `.deb` (sha256-verified)
+3. Installs Caddy from the official Caddy apt repository
+4. Generates a UUID, a random WebSocket path and a random localhost port, saved in
+   `/etc/proxysetup/state.env` (root-only)
+5. Writes `/etc/sing-box/config.json` and `/etc/caddy/Caddyfile`, opens 80/443 in ufw/firewalld
+   if active, starts both services and waits for the certificate
+
+## Using `proxyctl`
+
+```bash
+sudo proxyctl status              # health checks (services, cert, decoy page, WebSocket handshake)
+sudo proxyctl info                # connection parameters
+sudo proxyctl clash               # print a full Clash/Mihomo config
+sudo proxyctl clash -o clash.yaml # ...or write it to a file (owned by you, mode 600)
+sudo proxyctl logs [singbox|caddy] [-f]
+sudo proxyctl restart
+sudo proxyctl regen               # rotate UUID + WS path (old client configs stop working)
+sudo proxyctl update [VERSION]    # upgrade sing-box (and Caddy via apt)
+sudo proxyctl uninstall [-y]      # remove everything installed
+```
+
+Example `status`:
+
+```
+Services
+  ✔ sing-box 1.14.4 — active
+  ✔ caddy v2.11.9 — active
+  ✔ sing-box listening on 127.0.0.1:37447
+
+TLS (proxy.example.com)
+  ✔ certificate valid, expires Feb 17 10:59:26 2027 GMT (89 days)
+  ✔ trusted HTTPS handshake succeeds
+
+Endpoints
+  ✔ decoy site / → HTTP 200
+  ✔ WebSocket /c660cf4e87ece493b31bfedd → 101 Switching Protocols (reaches sing-box)
+
+All checks passed.
+```
+
+### Connecting a client
+
+Copy the file to your computer and import it into any Mihomo-based client (Clash Verge Rev,
+Clash Meta for Android, FlClash, Stash, ...):
+
+```bash
+ssh root@proxy.example.com proxyctl clash > clash.yaml
+```
+
+The config sets up a `PROXY` select group, sends LAN/loopback traffic direct, and everything
+else through the proxy. Edit `rules:` to suit your needs. For other clients (v2rayN, Shadowrocket,
+...), enter the values from `proxyctl info` manually: VMess, port 443, alterId 0, network `ws`,
+the WS path, TLS on, SNI and Host = your domain.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `does not resolve` / `resolves to [...]` during install | Fix the DNS record, wait for it to propagate, or use `--skip-dns-check` if you know it is right (e.g. behind a CDN) |
+| `port 80/443 is already in use` | Stop the other web server (`systemctl disable --now nginx apache2`) |
+| `HTTPS not reachable yet` / certificate check fails | `proxyctl logs caddy`, usually port 80 blocked by a cloud provider firewall or a DNS mismatch |
+| WebSocket → 404 | The Caddyfile doesn't match the state; run `sudo ./install.sh` again |
+| WebSocket → 502 | sing-box isn't running: `proxyctl logs singbox` |
+| `inbound/vmess ... EOF` errors in the sing-box log | Harmless, caused by `proxyctl status` handshakes that close without sending traffic |
+
+## Files on the server
+
+| Path | Contents |
+|---|---|
+| `/etc/proxysetup/state.env` | Domain, UUID, WS path, local port (mode 600) |
+| `/etc/sing-box/config.json` | Generated sing-box config |
+| `/etc/caddy/Caddyfile` | Generated Caddy config |
+| `/var/www/proxysetup/` | Placeholder site, which you can replace with your own static content |
+| `/usr/local/bin/proxyctl`, `/usr/local/lib/proxysetup/` | CLI |
+
+Configs are regenerated by `install.sh` and `proxyctl regen`, so hand edits will be overwritten.
+
+## Development
+
+```bash
+shellcheck -x install.sh proxyctl lib/common.sh tests/*.sh
+docker run --rm -v "$PWD:/src:ro" debian:trixie bash /src/tests/dryrun.sh   # configs + real tunnel via mihomo
+./tests/e2e-systemd.sh                                                     # full lifecycle under systemd
+```
+
+See [AGENTS.md](AGENTS.md) for conventions and commit style.
