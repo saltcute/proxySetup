@@ -24,6 +24,8 @@ client ──TLS:443──▶ Caddy ──(path == WS_PATH, Upgrade: websocket)�
 | `proxyctl` | CLI installed to `/usr/local/bin/proxyctl` |
 | `lib/common.sh` | Shared helpers **and the only place config writers live** (`write_singbox_config`, `write_caddyfile`, `install_singbox`, state handling). Sourced by both scripts. |
 | `www/index.html` | Decoy placeholder page |
+| `tests/dryrun.sh` | Container test: config validation + real tunnel through mihomo |
+| `tests/e2e-systemd.sh` | Full install/proxyctl lifecycle under systemd in Docker |
 | `README.md` | User-facing docs |
 
 ## Paths on the target server
@@ -51,14 +53,30 @@ client ──TLS:443──▶ Caddy ──(path == WS_PATH, Upgrade: websocket)�
 
 ## Testing
 
-1. `shellcheck install.sh proxyctl lib/common.sh`
-2. Config dry run in a container (no systemd/ACME):
-   `docker run --rm -v "$PWD:/src:ro" debian:trixie bash /src/tests/dryrun.sh` — or follow
-   the manual steps in README → *Development*. Validate output with `sing-box check` and
-   `caddy validate`.
-3. End to end on a real Debian 13 VPS with DNS pointing at it: install, `proxyctl status`
-   all ✔, then `proxyctl clash > c.yaml && mihomo -f c.yaml` locally and
-   `curl -x http://127.0.0.1:7890 https://api.ipify.org` returns the VPS IP.
+1. `shellcheck -x -P SCRIPTDIR/.. install.sh proxyctl lib/common.sh tests/*.sh` (no warnings allowed;
+   `docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:stable ...` if not installed)
+2. `docker run --rm -v "$PWD:/src:ro" debian:trixie bash /src/tests/dryrun.sh`: installs the
+   packages via `lib/common.sh`, validates the generated configs, runs sing-box + Caddy for
+   `localhost`, and tunnels a real HTTPS request through **mihomo** using the `proxyctl clash` output.
+3. `./tests/e2e-systemd.sh`: runs `install.sh` and every `proxyctl` command (status, regen,
+   update, uninstall) under systemd in Docker, using `proxy.internal` (Caddy internal CA).
+   The certificate-expiry line is expected to show ✘ there, because internal certs live ~12h.
+4. Before a release: a real Debian 13 VPS with DNS pointing at it. Install, check that
+   `proxyctl status` is all ✔, then run `proxyctl clash > c.yaml && mihomo -f c.yaml` locally and
+   `curl -x http://127.0.0.1:7890 https://api.ipify.org` should return the VPS IP.
+
+## Gotchas (learned the hard way)
+
+- The sing-box `.deb` ships `/etc/sing-box/config.json` as a **dpkg conffile** containing a sample
+  public shadowsocks inbound. We overwrite it, so package installs must use
+  `--force-confdef --force-confold` (otherwise upgrades stall on a prompt).
+- The packaged unit runs `sing-box -C /etc/sing-box`, which **merges every `*.json`** in that
+  directory. Never leave other JSON files there (`write_singbox_config` refuses to continue if any exist).
+- The unit runs as `User=sing-box`, so config.json must be group-readable by `sing-box`
+  (`root:sing-box 640`). The Caddyfile is `root:caddy 640`.
+- The postinst needs `systemd-sysusers`, which minimal container images lack.
+- `proxyctl status` exits non-zero when any check fails. Under `pipefail`, capture its output
+  before grepping it.
 
 ## Commit style — Conventional Commits 1.0.0
 
@@ -71,6 +89,6 @@ Optional footers (e.g. BREAKING CHANGE: ...)
 ```
 
 - **types:** `feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `ci`
-- **scopes:** `lib`, `installer`, `cli`, `web`, `docs`, `repo`
+- **scopes:** `lib`, `installer`, `cli`, `web`, `tests`, `docs`, `repo`
 - Breaking changes: `!` after type/scope plus a `BREAKING CHANGE:` footer.
 - One logical change per commit.
