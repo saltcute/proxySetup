@@ -34,7 +34,7 @@ die()  { printf '%sERROR:%s %s\n' "$C_RED" "$C_RST" "$*" >&2; exit 1; }
 ok()   { printf '  %s✔%s %s\n' "$C_GRN" "$C_RST" "$*"; }
 bad()  { printf '  %s✘%s %s\n' "$C_RED" "$C_RST" "$*"; }
 
-require_root() { [[ ${EUID} -eq 0 ]] || die "must be run as root (try: sudo $0 $*)"; }
+require_root() { [[ ${EUID} -eq 0 ]] || die "must be run as root (try: sudo $0)"; }
 
 # ---------------------------------------------------------------------------
 # System
