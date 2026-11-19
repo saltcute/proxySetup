@@ -150,7 +150,7 @@ wait_for_tls() {
   log "Waiting for TLS certificate for ${DOMAIN} (up to ~90s)"
   local _
   for _ in $(seq 1 30); do
-    if curl -fsS -o /dev/null --max-time 5 "https://${DOMAIN}/"; then
+    if curl -fs -o /dev/null --max-time 5 "https://${DOMAIN}/"; then
       log "HTTPS is up"
       return 0
     fi
