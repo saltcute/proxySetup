@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+# proxyctl — status and connection details for the proxysetup deployment.
+set -euo pipefail
+
+PROXYCTL_VERSION=1.0.0
+
+# Locate common.sh: repo checkout first (lib/ next to this script), then installed copy.
+_self=$(readlink -f "${BASH_SOURCE[0]}")
+for _lib in "$(dirname "$_self")/lib/common.sh" /usr/local/lib/proxysetup/common.sh; do
+  if [[ -r "$_lib" ]]; then
+    # shellcheck source=lib/common.sh
+    source "$_lib"
+    break
+  fi
+done
+declare -F load_state >/dev/null || { echo "proxyctl: cannot find common.sh" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+proxyctl ${PROXYCTL_VERSION} — manage the sing-box VMess+WS+TLS deployment
+
+Usage: sudo proxyctl <command> [args]
+
+Commands:
+  status               Health of services, TLS certificate and WebSocket endpoint
+  info                 Connection parameters (server, uuid, path, ...)
+  clash [-o FILE]      Print a complete Clash/Mihomo config (or write it to FILE)
+  logs [singbox|caddy] [-f]
+                       Show recent service logs (-f to follow)
+  restart              Restart sing-box and Caddy
+  regen                Generate a new UUID and WS path (invalidates old clients)
+  update [VERSION]     Upgrade sing-box (latest stable by default) and Caddy
+  uninstall [-y]       Remove everything installed by install.sh
+  help                 Show this help
+EOF
+}
+
+# ---------------------------------------------------------------------------
+cmd_status() {
+  require_root
+  load_state
+  local failed=0 svc state ver code enddate days now
+
+  printf '%sServices%s\n' "$C_BLD" "$C_RST"
+  for svc in sing-box caddy; do
+    state=$(systemctl is-active "$svc" 2>/dev/null || true)
+    case "$svc" in
+      sing-box) ver=$(sing-box version 2>/dev/null | awk 'NR==1{print $3}') ;;
+      caddy) ver=$(caddy version 2>/dev/null | awk '{print $1}') ;;
+    esac
+    if [[ "$state" == active ]]; then
+      ok "${svc} ${ver:-?} — active"
+    else
+      bad "${svc} ${ver:-?} — ${state:-unknown}"; failed=1
+    fi
+  done
+  if [[ -n "$(ss -ltnH "src 127.0.0.1 and sport = :${LOCAL_PORT}" 2>/dev/null)" ]]; then
+    ok "sing-box listening on 127.0.0.1:${LOCAL_PORT}"
+  else
+    bad "nothing listening on 127.0.0.1:${LOCAL_PORT}"; failed=1
+  fi
+
+  printf '\n%sTLS (%s)%s\n' "$C_BLD" "$DOMAIN" "$C_RST"
+  enddate=$(echo | timeout 8 openssl s_client -connect "${DOMAIN}:443" -servername "$DOMAIN" 2>/dev/null \
+    | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2 || true)
+  if [[ -n "$enddate" ]]; then
+    now=$(date +%s)
+    days=$(( ($(date -d "$enddate" +%s) - now) / 86400 ))
+    if (( days > 7 )); then
+      ok "certificate valid, expires ${enddate} (${days} days)"
+    else
+      bad "certificate expires ${enddate} (${days} days)"; failed=1
+    fi
+  else
+    bad "could not fetch certificate from ${DOMAIN}:443"; failed=1
+  fi
+  if curl -fsS -o /dev/null --max-time 6 "https://${DOMAIN}/" 2>/dev/null; then
+    ok "trusted HTTPS handshake succeeds"
+  else
+    bad "HTTPS request to https://${DOMAIN}/ failed (untrusted cert or unreachable)"; failed=1
+  fi
+
+  printf '\n%sEndpoints%s\n' "$C_BLD" "$C_RST"
+  code=$(curl -k -s -o /dev/null -w '%{http_code}' --max-time 6 "https://${DOMAIN}/" 2>/dev/null || true)
+  if [[ "$code" == 200 ]]; then
+    ok "decoy site / → HTTP 200"
+  else
+    bad "decoy site / → HTTP ${code:-none}"; failed=1
+  fi
+  code=$(ws_probe)
+  case "$code" in
+    101) ok "WebSocket ${WS_PATH} → 101 Switching Protocols (reaches sing-box)" ;;
+    404) bad "WebSocket path → 404 (Caddy is not routing it to sing-box)"; failed=1 ;;
+    502) bad "WebSocket path → 502 (Caddy cannot reach sing-box on :${LOCAL_PORT})"; failed=1 ;;
+    *) bad "WebSocket path → HTTP ${code:-none}"; failed=1 ;;
+  esac
+
+  echo
+  if [[ $failed -eq 0 ]]; then
+    printf '%sAll checks passed.%s\n' "$C_GRN" "$C_RST"
+  else
+    printf '%sSome checks failed.%s See: proxyctl logs singbox | proxyctl logs caddy\n' "$C_RED" "$C_RST"
+  fi
+  return "$failed"
+}
+
+# Perform a WebSocket handshake against the public endpoint; print the HTTP status.
+ws_probe() {
+  local key
+  key=$(head -c 16 /dev/urandom | base64)
+  # After a 101 the connection stays open, so curl hits --max-time; the code is still printed.
+  curl -k --http1.1 -s -o /dev/null -w '%{http_code}' --max-time 4 \
+    -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+    -H 'Sec-WebSocket-Version: 13' -H "Sec-WebSocket-Key: ${key}" \
+    "https://${DOMAIN}${WS_PATH}" 2>/dev/null || true
+}
+
+cmd_info() {
+  require_root
+  load_state
+  printf '%sVMess + WebSocket + TLS%s\n' "$C_BLD" "$C_RST"
+  printf '  %-12s %s\n' \
+    "server" "$DOMAIN" \
+    "port" "443" \
+    "uuid" "$UUID" \
+    "alterId" "0" \
+    "cipher" "auto" \
+    "network" "ws" \
+    "ws path" "$WS_PATH" \
+    "ws host" "$DOMAIN" \
+    "tls" "true" \
+    "sni" "$DOMAIN"
+  printf '\n%sServer%s\n' "$C_BLD" "$C_RST"
+  printf '  %-12s %s\n' \
+    "sing-box" "${SINGBOX_VERSION:-?} on 127.0.0.1:${LOCAL_PORT}" \
+    "installed" "${INSTALLED_AT:-?}" \
+    "state" "$STATE_FILE"
+}
+
+cmd_clash() {
+  require_root
+  load_state
+  local out=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -o | --output) out="${2:?missing file for $1}"; shift 2 ;;
+      *) die "unknown option for clash: $1" ;;
+    esac
+  done
+  if [[ -z "$out" ]]; then
+    render_clash
+    return 0
+  fi
+  (umask 077; render_clash >"$out")
+  # Hand the file to the invoking user when run through sudo.
+  if [[ -n "${SUDO_USER:-}" ]]; then
+    chown "$SUDO_USER:" "$out" 2>/dev/null || true
+  fi
+  log "Wrote Clash/Mihomo config to ${out}"
+}
+
+cmd_logs() {
+  local units=() follow=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      singbox | sing-box) units+=(-u sing-box) ;;
+      caddy) units+=(-u caddy) ;;
+      -f | --follow) follow=(-f) ;;
+      *) die "unknown argument for logs: $1" ;;
+    esac
+    shift
+  done
+  [[ ${#units[@]} -gt 0 ]] || units=(-u sing-box -u caddy)
+  exec journalctl "${units[@]}" -n 100 --no-pager "${follow[@]}"
+}
+
+cmd_restart() {
+  require_root
+  reload_services
+  log "Restarted sing-box and reloaded Caddy"
+}
+
+cmd_regen() {
+  require_root
+  load_state
+  log "Generating new UUID and WS path"
+  UUID=$(random_uuid)
+  WS_PATH=$(random_ws_path)
+  save_state
+  write_singbox_config
+  write_caddyfile
+  reload_services
+  log "Done. Existing clients will stop working — export a new config:"
+  echo "    sudo proxyctl clash -o clash.yaml"
+}
+
+cmd_update() {
+  require_root
+  load_state
+  install_singbox "${1:-}"
+  save_state
+  log "Upgrading Caddy from apt (if newer)"
+  apt-get update -q >/dev/null
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q --only-upgrade caddy >/dev/null
+  write_singbox_config
+  reload_services
+  log "Updated: sing-box ${SINGBOX_VERSION}, $(caddy version | awk '{print $1}')"
+}
+
+cmd_uninstall() {
+  require_root
+  local yes=0 reply
+  [[ "${1:-}" == "-y" || "${1:-}" == "--yes" ]] && yes=1
+  if [[ $yes -eq 0 ]]; then
+    read -r -p "Remove sing-box, Caddy, configs and proxyctl from this server? [y/N] " reply
+    [[ "$reply" =~ ^[Yy]$ ]] || { echo "Aborted."; return 1; }
+  fi
+  log "Stopping services"
+  systemctl disable --now sing-box caddy >/dev/null 2>&1 || true
+  log "Purging packages"
+  DEBIAN_FRONTEND=noninteractive apt-get purge -y -q sing-box caddy >/dev/null 2>&1 || true
+  rm -f "$CADDY_SOURCES" "$CADDY_KEYRING"
+  rm -rf "$STATE_DIR" "$SINGBOX_CONF_DIR" "$WEB_ROOT" /etc/caddy
+  log "Removing proxyctl"
+  rm -rf "$LIB_DIR"
+  rm -f "$BIN_PATH"
+  log "Uninstalled. Firewall rules for 80/443 (if any) were left in place."
+}
+
+# ---------------------------------------------------------------------------
+cmd="${1:-help}"
+[[ $# -gt 0 ]] && shift
+case "$cmd" in
+  status) cmd_status "$@" ;;
+  info) cmd_info "$@" ;;
+  clash) cmd_clash "$@" ;;
+  logs) cmd_logs "$@" ;;
+  restart) cmd_restart "$@" ;;
+  regen) cmd_regen "$@" ;;
+  update) cmd_update "$@" ;;
+  uninstall) cmd_uninstall "$@" ;;
+  help | -h | --help) usage ;;
+  version | --version) echo "proxyctl ${PROXYCTL_VERSION}" ;;
+  *) usage >&2; exit 2 ;;
+esac
