@@ -139,7 +139,15 @@ install_singbox() {
     warn "no published checksum for this asset; relying on HTTPS"
   fi
 
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${tmp}/sing-box.deb" >/dev/null \
+  # The package's postinst needs systemd-sysusers (always present on a real Debian host).
+  if ! command -v systemd-sysusers >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q systemd >/dev/null
+  fi
+  # /etc/sing-box/config.json is a dpkg conffile that we replace; keep ours on upgrades
+  # instead of stalling on dpkg's interactive conffile prompt.
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q --allow-downgrades \
+    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+    "${tmp}/sing-box.deb" >/dev/null \
     || die "failed to install sing-box package"
   log "sing-box $(sing-box version | awk 'NR==1{print $3}') installed"
 }
@@ -170,12 +178,19 @@ singbox_service_user() {
   if command -v systemctl >/dev/null 2>&1; then
     u=$(systemctl show -p User --value sing-box 2>/dev/null || true)
   fi
+  if [[ -z "$u" && -r /usr/lib/systemd/system/sing-box.service ]]; then
+    u=$(sed -n 's/^User=//p' /usr/lib/systemd/system/sing-box.service | head -n1)
+  fi
+  id "${u:-root}" >/dev/null 2>&1 || u=root
   echo "${u:-root}"
 }
 
 write_singbox_config() {
-  local user tmp
+  local user tmp extra
   install -d -m 755 "$SINGBOX_CONF_DIR"
+  # The packaged unit runs `sing-box -C /etc/sing-box`, merging every *.json there.
+  extra=$(find "$SINGBOX_CONF_DIR" -maxdepth 1 -name '*.json' ! -name "$(basename "$SINGBOX_CONF")" 2>/dev/null)
+  [[ -z "$extra" ]] || die "unexpected config files in ${SINGBOX_CONF_DIR} would be merged by sing-box: ${extra//$'\n'/ }"
   tmp="${SINGBOX_CONF}.tmp"
   jq -n \
     --argjson port "$LOCAL_PORT" \
