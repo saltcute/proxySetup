@@ -1,0 +1,11 @@
+# editors / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# generated client configs and local secrets — never commit
+*.yaml
+*.yml
+state.env
